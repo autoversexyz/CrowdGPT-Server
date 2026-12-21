@@ -2471,6 +2471,12 @@ MATCHMAKING = {
     # and mixed-hardware fleets don't deadlock for 30 min. Same-actor guard and mandatory
     # cross-check remain strictly enforced. 0 disables fallback.
     "FALLBACK_WAIT_S": _env_int("CROWDGPT_MATCH_FALLBACK_S", 90),
+    # Clear every member's wait stamp (_WAITERS) when its pool activates. Without this the member
+    # whose arrival activated a pool kept its stamp through the whole task, so its next request
+    # counted that task as waiting time and the fallback above opened on its first poll, forcing
+    # two bf16 cards of different generations to fp32 with no real wait. 0 restores the old
+    # behaviour, for a before-and-after comparison or a rollback without a redeploy.
+    "RESET_WAIT_ON_ACTIVATION": os.getenv("CROWDGPT_MATCH_RESET_WAIT", "1") != "0",
     # When a duo is left with one useful member (the other went silent, handed its task back,
     # or is too slow for POOL_COMPLETE_S), the empty seat is offered with the SAME task to
     # another client instead of discarding the delta already delivered.  Unlike the old
@@ -2526,8 +2532,7 @@ def _waited_s(client_key: str) -> float:
 # far apart a pool's deltas land, how long completion takes, and how pools end. In memory only, over
 # the last POOL_TIMES_HOURS. A wait starts when /fl/task first hears from a client without a task,
 # so "server aggregating" and "round closing" answers count too. It has its own stamp instead of
-# _WAITERS: the member whose join activates a pool gets its task without passing _clear_waiting,
-# so its _WAITERS entry stays.
+# _WAITERS, which starts only when matchmaking first sees the client and drives the fallback.
 POOL_TIMES_HOURS = 24
 POOL_TIMES_MAX = 5000
 # "tasks": one row per member handed a task, with its native precision and the pool's, so the
@@ -4569,6 +4574,13 @@ def _activate_pool(pool: dict):
     log.info(f"🎯 Pool {pool_id} activated → chunk {chunk_idx}, {len(pool['clients'])} clients, "
              f"seed {target_seed}, steps={target_steps}, "
              f"autocast={pool_autocast}, optimizer={pool_optimizer}, lr={pool_lr:g}, warmup={pool_warmup}")
+    # Every member has its task now, so none of them is waiting for a pool any more
+    # (RESET_WAIT_ON_ACTIVATION). Covers _matchmake, power solo and the cleanup tick. Looked up
+    # rather than named, like the helpers above, for the tests that run this function alone.
+    _cw = globals().get("_clear_waiting")
+    if (globals().get("MATCHMAKING") or {}).get("RESET_WAIT_ON_ACTIVATION", True) and callable(_cw):
+        for c in pool["clients"]:
+            _cw(c)
     return True
 
 # ============ POWER USERS ============
