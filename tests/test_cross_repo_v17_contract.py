@@ -201,6 +201,7 @@ class GetTaskPoolSizeAndLockTests(unittest.TestCase):
             "_is_power_client": lambda _ck: False,
             "_matchmake": lambda _ck, **_kw: pool,
             "_note_task_issued": lambda *_a: None,
+            "_note_task_precision": lambda *_a: None,
             "_issue_ticket": lambda *_a: None,
             "_build_task_payload": _build_payload,
             "_persist_round_state": lambda: None,

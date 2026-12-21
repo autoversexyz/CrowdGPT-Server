@@ -251,5 +251,220 @@ class CompletePoolOutcome(unittest.TestCase):
         self.assertNotIn("p1", ns["pools"])
 
 
+class PrecisionStats(unittest.TestCase):
+    """How much bf16-capable training ran in bf16, why the rest did not, how often FLA-capable
+    members ran the fla kernel, and waits by group, as /api/stats reports them under poolTimes."""
+
+    SEQ, BS = 2048, 2
+
+    def setUp(self):
+        import logging
+        log = logging.getLogger("test_pool_times_precision")
+        log.addHandler(logging.NullHandler())
+        self.ns = {"time": time, "threading": threading, "Optional": typing.Optional,
+                   "log": log, "FL_CONFIG": {"IP_TIMEOUT_S": 300}, "POOL_BF16": "arch",
+                   "client_hardware": {}, "CROSS_CHECK": {"TARGET_BATCH_SIZE": self.BS},
+                   "MODEL_CONFIG": {"maxSeqLen": self.SEQ}}
+        names = HELPERS + ("_fp32_reason", "_task_precision_record", "_note_task_precision",
+                           "_gpu_arch_class", "_gpu_card_class", "_compute_cap_for",
+                           "_pool_ccs", "_pool_archs", "_pool_cards")
+        exec(compile(_extract(names, CONSTANTS), str(SERVER), "exec"), self.ns)
+
+    def card(self, key, gpu, cc, autocast="bf16", **extra):
+        hw = {"backend": "CUDA", "gpu": gpu, "compute_cap": cc, "autocast": autocast, "bs": self.BS}
+        hw.update(extra)
+        self.ns["client_hardware"][key] = hw
+
+    def issue(self, key, pool, now, asked=None, payload=None):
+        """What get_task does: record the issue, build the payload, record what the payload carries."""
+        if asked is not None:
+            self.ns["_note_task_ask"](key, now=asked)
+        issued = self.ns["_note_task_issued"](key, pool, now=now)
+        if payload is None:
+            cc = {"targetAutocast": pool["target_autocast"]}
+            if pool.get("target_deltanet_kernel"):
+                cc["targetDeltaNetKernel"] = pool["target_deltanet_kernel"]
+            payload = {"crossCheck": cc}
+        self.ns["_note_task_precision"](key, pool, payload, issued)
+
+    def summary(self, now=1000.0):
+        return self.ns["_pool_times_summary"](now=now)
+
+    def pool(self, pid, clients, target, steps=900, **extra):
+        """A pool as _activate_pool leaves it, including the fp32 reason it records."""
+        p = {"pool_id": pid, "clients": list(clients), "target_autocast": target, "target_steps": steps,
+             "hardware_sig": ("CUDA", "", target), **extra}
+        if target == "fp32":
+            p["fp32_reason"] = self.ns["_fp32_reason"](p)
+        return p
+
+    def test_bf16_tasks_and_their_waits_by_group(self):
+        self.card("a", "RTX PRO 6000 Blackwell", "sm_120")
+        self.card("b", "RTX PRO 6000 Blackwell", "sm_120")
+        p = self.pool("p", ["a", "b"], "bf16")
+        self.issue("a", p, now=100.0, asked=40.0)
+        self.issue("b", p, now=100.0, asked=100.0)
+        s = self.summary()
+        self.assertEqual(s["bf16Native"]["tasks"], {"bf16": 2, "fp32": 0})
+        self.assertEqual(s["bf16Native"]["steps"], {"bf16": 1800, "fp32": 0})
+        self.assertEqual(s["bf16Native"]["bf16Share"], {"tasks": 1.0, "steps": 1.0})
+        self.assertEqual(s["bf16Native"]["fp32Reasons"], {})
+        self.assertEqual(s["waitByGroupMinutes"], {"CUDA-bf16": {"tasks": 2, "p50": 1.0, "p90": 1.0, "max": 1.0}})
+
+    def test_fp32_reasons_follow_the_pool_precision_rule(self):
+        self.card("bw1", "RTX PRO 6000 Blackwell", "sm_120")
+        self.card("bw2", "RTX PRO 6000 Blackwell", "sm_120")
+        self.card("ada", "RTX 4090", "sm_89")
+        self.card("t4", "Tesla T4", "sm_75", autocast="fp32")
+        p1 = self.pool("p1", ["bw1", "t4"], "fp32")
+        self.issue("bw1", p1, now=100.0)
+        self.issue("t4", p1, now=100.0)
+        self.issue("bw2", self.pool("p2", ["ada", "bw2"], "fp32"), now=110.0)
+        self.issue("bw1", self.pool("p3", ["bw2", "bw1"], "fp32", rescue={"open": False, "by": "bw1"}), now=120.0)
+        s = self.summary()
+        self.assertEqual(s["bf16Native"]["fp32Reasons"],
+                         {"fp32_member": 1, "mixed_generation": 1, "rescue_seat": 1})
+        # the fp32-native card is not a bf16-native task
+        self.assertEqual(s["bf16Native"]["tasks"], {"bf16": 0, "fp32": 3})
+
+    def test_the_reason_is_the_one_recorded_at_activation(self):
+        self.card("bw", "RTX PRO 6000 Blackwell", "sm_120")
+        self.card("t4", "Tesla T4", "sm_75", autocast="fp32")
+        p = self.pool("p", ["bw", "t4"], "fp32")
+        p["clients"].remove("t4")        # the fp32 card leaves before bw fetches its task
+        self.issue("bw", p, now=100.0)
+        self.assertEqual(self.summary()["bf16Native"]["fp32Reasons"], {"fp32_member": 1})
+
+    def test_bf16_off_is_its_own_reason(self):
+        self.ns["POOL_BF16"] = "off"
+        self.card("a", "RTX 4090", "sm_89")
+        self.card("b", "RTX 4090", "sm_89")
+        self.issue("a", self.pool("p", ["a", "b"], "fp32"), now=100.0)
+        self.assertEqual(self.summary()["bf16Native"]["fp32Reasons"], {"bf16_off": 1})
+
+    def test_power_solo_tasks_are_counted_apart(self):
+        self.card("a", "RTX 4090", "sm_89")
+        self.card("b", "RTX 4090", "sm_89")
+        self.card("c", "RTX 3090", "sm_86")
+        self.issue("a", self.pool("solo", ["a"], "bf16", power=True), now=100.0)
+        self.issue("b", self.pool("p", ["b", "c"], "fp32"), now=100.0)
+        s = self.summary()["bf16Native"]
+        self.assertEqual(s["powerSoloTasks"], 1)
+        self.assertEqual(s["tasks"], {"bf16": 0, "fp32": 1})
+        self.assertEqual(s["bf16Share"], {"tasks": 0.0, "steps": 0.0})
+
+    def test_fla_capable_members_by_kernel_and_cause(self):
+        self.card("f1", "RTX 4090", "sm_89", deltanet_kernel="fla")
+        self.card("f2", "RTX 4090", "sm_89", deltanet_kernel="fla")
+        self.card("t", "RTX 4090", "sm_89", deltanet_kernel="torch")
+        self.card("old", "RTX 3090", "sm_86", deltanet_kernel="fla")
+        self.issue("f1", self.pool("p1", ["f1", "f2"], "bf16", target_deltanet_kernel="fla"), now=100.0)
+        self.issue("f2", self.pool("p2", ["f2", "t"], "bf16", target_deltanet_kernel="torch"), now=100.0)
+        self.issue("t", self.pool("p2b", ["f2", "t"], "bf16", target_deltanet_kernel="torch"), now=100.0)
+        self.issue("old", self.pool("p3", ["f1", "old"], "fp32", target_deltanet_kernel="torch"), now=100.0)
+        s = self.summary()["flaCapable"]
+        self.assertEqual(s["tasks"], {"fla": 1, "torch_bf16": 1, "torch_fp32": 1})
+        self.assertEqual(s["flaShare"], round(1 / 3, 3))
+
+    def test_the_payload_kernel_is_counted_not_the_pool_field(self):
+        self.card("f1", "RTX 4090", "sm_89", deltanet_kernel="fla")
+        self.card("f2", "RTX 4090", "sm_89", deltanet_kernel="fla")
+        restored = self.pool("r", ["f1", "f2"], "bf16")          # restored: no kernel field on the pool
+        self.issue("f1", restored, now=100.0,
+                   payload={"crossCheck": {"targetAutocast": "bf16", "targetDeltaNetKernel": "fla"}})
+        forced = self.pool("p", ["f1", "f2"], "fp32", target_deltanet_kernel="fla")
+        self.issue("f2", forced, now=100.0,                       # the payload turns fla into torch
+                   payload={"crossCheck": {"targetAutocast": "fp32", "targetDeltaNetKernel": "torch"}})
+        self.assertEqual(self.summary()["flaCapable"]["tasks"], {"fla": 1, "torch_bf16": 0, "torch_fp32": 1})
+
+    def test_v16_pools_leave_the_fla_counts_empty(self):
+        self.card("f1", "RTX 4090", "sm_89", deltanet_kernel="fla")
+        self.issue("f1", self.pool("p", ["f1"], "bf16"), now=100.0)
+        self.assertEqual(self.summary()["flaCapable"],
+                         {"tasks": {"fla": 0, "torch_bf16": 0, "torch_fp32": 0}, "flaShare": None})
+
+    def test_refetching_the_same_task_is_one_task(self):
+        self.card("a", "RTX 4090", "sm_89")
+        p = self.pool("p", ["a"], "bf16")
+        self.issue("a", p, now=100.0)
+        self.issue("a", p, now=160.0)
+        self.assertEqual(len(self.ns["_POOL_TIMES"]["tasks"]), 1)
+        self.assertIsNone(self.ns["_note_task_issued"]("a", p, now=200.0))
+
+    def test_rows_older_than_the_window_drop_out(self):
+        self.card("a", "RTX 4090", "sm_89")
+        self.issue("a", self.pool("p", ["a"], "bf16"), now=0.0)
+        self.assertEqual(self.summary(now=25 * 3600.0)["bf16Native"]["tasks"], {"bf16": 0, "fp32": 0})
+
+
+class GetTaskRecordsThePayload(unittest.TestCase):
+    """get_task records a task's precision from the payload it built, for a newly issued task."""
+
+    def test_order_of_calls(self):
+        fn = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "get_task")
+        calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                 and c.func.id in ("_note_task_issued", "_build_task_payload", "_note_task_precision")]
+        calls.sort(key=lambda c: (c.lineno, c.col_offset))
+        self.assertEqual([c.func.id for c in calls],
+                         ["_note_task_issued", "_build_task_payload", "_note_task_precision"])
+        record = calls[2]
+        self.assertEqual([a.id for a in record.args if isinstance(a, ast.Name)],
+                         ["client_key", "pool", "metadata", "issued"])
+
+
+class ActivationRecordsTheFp32Reason(unittest.TestCase):
+    """The real _activate_pool stores why it chose fp32, for the stats above."""
+
+    NAMES = ("_gpu_arch_class", "_gpu_card_class", "_compute_cap_for", "_pool_ccs", "_pool_archs",
+             "_pool_cards", "_client_opt_caps", "_norm_opt", "_pool_target_optimizer",
+             "_pool_target_autocast", "_fp32_reason", "_clear_waiting", "_activate_pool")
+
+    class _Pub:
+        def event(self, *a, **k):
+            pass
+
+    def activate(self, cards):
+        import logging
+        log = logging.getLogger("test_pool_times_activation")
+        log.addHandler(logging.NullHandler())
+        base = {"backend": "CUDA", "bs": 2, "vram_gb": 24.0, "optim": "adamw8bit",
+                "optim_can_fp32": True, "optim_can_8bit": True, "engram": True}
+        hw = {k: {**base, "gpu": g, "compute_cap": cc, "autocast": ac} for k, (g, cc, ac) in cards.items()}
+        ns = {"Optional": typing.Optional, "time": time, "log": log, "POOL_BF16": "arch", "ORCH": None,
+              "client_hardware": hw, "round_state": {"current_round": 1}, "db": {"tasks": {}}, "_WAITERS": {},
+              "CROSS_CHECK": {"TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": 2, "TARGET_ACCUM_STEPS": 8},
+              "shard_lock": threading.Lock(), "dataset_info": {"initialized": True},
+              "_ensure_permutation": lambda: None, "data_position": {"currentChunkIdx": 0},
+              "_advance_chunk_pointer": lambda: None, "save_dataset_state": lambda: None,
+              "_cohort_seed": lambda pid: 1234, "current_data_shard": {},
+              "_persist_pool_activated": lambda pool: None, "PUB": self._Pub(),
+              "_throughput_step_cap": lambda pid, clients, steps, precision=None: (steps, None, False, ""),
+              "_round_step_cap": lambda pid, clients, steps, precision=None: (steps, ""),
+              "_round_time_left_s": lambda: 3600.0,
+              "_pool_target_warmup_steps": lambda pool: 0, "_pool_target_lr": lambda pool: 3e-4,
+              "MODEL_CONFIG": {"maxSeqLen": 512}, "_engine_counts": lambda pools: {}}
+        exec(compile(_extract(self.NAMES), str(SERVER), "exec"), ns)
+        keys = list(cards)
+        first = hw[keys[0]]
+        pool = {"pool_id": "p", "clients": keys, "status": "forming", "created_at": time.time(),
+                "hardware_sig": (first["backend"], "", first["autocast"])}
+        self.assertTrue(ns["_activate_pool"](pool))
+        return pool
+
+    def test_an_fp32_member_is_recorded(self):
+        pool = self.activate({"bw": ("RTX PRO 6000 Blackwell", "sm_120", "bf16"),
+                              "t4": ("Tesla T4", "sm_75", "fp32")})
+        self.assertEqual((pool["target_autocast"], pool["fp32_reason"]), ("fp32", "fp32_member"))
+
+    def test_mixed_generations_are_recorded(self):
+        pool = self.activate({"a": ("RTX 4090", "sm_89", "bf16"), "b": ("RTX 3090", "sm_86", "bf16")})
+        self.assertEqual((pool["target_autocast"], pool["fp32_reason"]), ("fp32", "mixed_generation"))
+
+    def test_a_bf16_pool_records_no_reason(self):
+        pool = self.activate({"a": ("RTX 4090", "sm_89", "bf16"), "b": ("RTX 4090", "sm_89", "bf16")})
+        self.assertEqual(pool["target_autocast"], "bf16")
+        self.assertNotIn("fp32_reason", pool)
+
+
 if __name__ == "__main__":
     unittest.main()

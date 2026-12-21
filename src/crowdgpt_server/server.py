@@ -2544,7 +2544,9 @@ def _waited_s(client_key: str) -> float:
 # delivery. The matchmaking wait ends earlier, when the pool activates.
 POOL_TIMES_HOURS = 24
 POOL_TIMES_MAX = 5000
-_POOL_TIMES = {"waits": [], "members": [], "pools": [], "missing": []}
+# "tasks": one row per member handed a task, with its native precision and the pool's, so the
+# stats can say how much bf16-capable training ran in bf16 and why the rest did not.
+_POOL_TIMES = {"waits": [], "members": [], "pools": [], "missing": [], "tasks": []}
 _POOL_TIMES_LOCK = threading.Lock()
 _TASK_WAIT_SINCE: dict = {}     # client -> [first ask, last ask] while it has no task
 
@@ -2573,17 +2575,74 @@ def _note_task_ask(client_key: str, now: Optional[float] = None) -> None:
                 _TASK_WAIT_SINCE.pop(key, None)
 
 
-def _note_task_issued(client_key: str, pool: dict, now: Optional[float] = None) -> None:
+def _note_task_issued(client_key: str, pool: dict, now: Optional[float] = None) -> Optional[dict]:
     """A client is being handed its pool's task: record how long it asked for work first.
-    Fetching the same task again (after a failed download) is not a new wait."""
+    Fetching the same task again (after a failed download) is not a new wait. Returns the issue
+    time and wait for a new task (for _note_task_precision), None for a refetch."""
     now = time.time() if now is None else float(now)
     st = _TASK_WAIT_SINCE.pop(client_key, None)
     issued = pool.setdefault("issued_to", [])
     if client_key in issued:
-        return
+        return None
     issued.append(client_key)
+    wait_s = max(0.0, now - float(st[0])) if st is not None else None
     if st is not None:
-        _times_append("waits", (now, max(0.0, now - float(st[0]))))
+        _times_append("waits", (now, wait_s))
+    return {"at": now, "wait_s": wait_s}
+
+
+def _note_task_precision(client_key: str, pool: dict, payload: dict, issued: Optional[dict]) -> None:
+    """Record the precision and DeltaNet kernel a newly issued task really carries (its payload's
+    crossCheck block, which can differ from the pool's own fields for a restored pool)."""
+    if issued is None:
+        return
+    try:
+        cc = (payload or {}).get("crossCheck") or {}
+        _times_append("tasks", _task_precision_record(client_key, pool, issued["at"], issued["wait_s"],
+                                                      cc.get("targetAutocast"), cc.get("targetDeltaNetKernel")))
+    except Exception as e:
+        log.warning(f"⚠️ task precision not recorded for {client_key}: {e}")
+
+
+def _fp32_reason(pool: dict) -> str:
+    """Why _pool_target_autocast chose fp32 for this pool, checked in the same order. Called when
+    the pool activates, so a member that leaves later cannot change the answer."""
+    if POOL_BF16 == "off":
+        return "bf16_off"
+    for c in pool["clients"]:
+        if str((client_hardware.get(c) or {}).get("autocast") or "").lower() == "fp32":
+            return "fp32_member"
+    if len(_pool_ccs(pool)) > 1 or (POOL_BF16 in ("arch", "strict") and len(_pool_archs(pool)) > 1):
+        return "mixed_generation"
+    if POOL_BF16 == "strict" and len(_pool_cards(pool)) > 1:
+        return "card_mismatch"
+    sig = pool.get("hardware_sig") or ()
+    if len(sig) > 2 and str(sig[2] or "").lower() == "fp32":
+        return "pool_signature"
+    return "other"
+
+
+def _task_precision_record(client_key: str, pool: dict, now: float, wait_s: Optional[float],
+                           target=None, kernel=None) -> tuple:
+    """(time, backend, native, target, fp32 reason, steps, wait s, solo, fla-capable, kernel) for
+    one member handed its pool's task. native is the precision the server pools the client in after
+    forcing (get_task). A bf16-native member in an fp32 pool gets the reason recorded at activation,
+    or rescue_seat if it took a rescue seat in a pool whose precision was already fixed."""
+    hw = client_hardware.get(client_key) or {}
+    backend = str(hw.get("backend") or "?").upper()
+    native = str(hw.get("autocast") or "?").lower()
+    target = str(target or "?").lower()
+    reason = None
+    if native == "bf16" and target == "fp32":
+        if (pool.get("rescue") or {}).get("by") == client_key:
+            reason = "rescue_seat"
+        else:
+            reason = pool.get("fp32_reason") or "unrecorded"
+    solo = bool(pool.get("power")) and len(pool.get("clients") or ()) == 1
+    fla = str(hw.get("deltanet_kernel") or "").strip().lower() == "fla"
+    kernel = str(kernel or "").strip().lower()
+    return (now, backend, native, target, reason, int(pool.get("target_steps") or 0), wait_s,
+            solo, fla, kernel if kernel in ("fla", "torch") else None)
 
 
 def _note_pool_end(pool: dict, outcome: str, now: Optional[float] = None,
@@ -2622,6 +2681,7 @@ def _pool_times_summary(now: Optional[float] = None) -> dict:
         members = [sec for t, sec in _POOL_TIMES["members"] if t >= cut]
         recs = [r for r in _POOL_TIMES["pools"] if r[0] >= cut]
         missing = [why for t, why in _POOL_TIMES["missing"] if t >= cut]
+        tasks = [r for r in _POOL_TIMES["tasks"] if r[0] >= cut]
 
     def minutes(vals):
         vals = sorted(v / 60.0 for v in vals if v is not None)
@@ -2636,13 +2696,52 @@ def _pool_times_summary(now: Optional[float] = None) -> dict:
     for why in missing:
         missed[why] = missed.get(why, 0) + 1
     tw, tm = sum(waits), sum(members)
+
+    # bf16-native members of shared pools by the precision their pool trained in, and why the fp32
+    # ones did; FLA-capable members by the DeltaNet kernel their pool ran (Crowd-v1.7), with torch
+    # split by cause: an fp32 pool always runs torch, a bf16 one only when a member lacks fla. Power-user
+    # solo pools keep the native precision by design, so they are counted apart. Tasks are counted
+    # when handed out, whether or not their delta arrived.
+    by = {"bf16": [0, 0], "fp32": [0, 0]}
+    kernels = {"fla": 0, "torch_bf16": 0, "torch_fp32": 0}
+    solo_tasks, reasons, group_waits = 0, {}, {}
+    for _t, backend, native, target, reason, steps, wait_s, solo, fla, kernel in tasks:
+        if wait_s is not None:
+            group_waits.setdefault(f"{backend}-{native}", []).append(wait_s)
+        if solo:
+            solo_tasks += 1
+            continue
+        if fla and kernel is not None and target in by:
+            k = "fla" if kernel == "fla" else f"torch_{target}"
+            kernels[k] = kernels.get(k, 0) + 1
+        if native != "bf16" or target not in by:
+            continue
+        by[target][0] += 1
+        by[target][1] += steps
+        if reason:
+            reasons[reason] = reasons.get(reason, 0) + 1
+
+    def share(i):
+        total = by["bf16"][i] + by["fp32"][i]
+        return round(by["bf16"][i] / total, 3) if total else None
+
+    fla_total = sum(kernels.values())
+
     return {"hours": POOL_TIMES_HOURS, "tasks": len(waits), "deltas": len(members), "pools": len(recs),
             "waitForTaskMinutes": minutes(waits), "activationToDeltaMinutes": minutes(members),
             "deltaSpreadMinutes": minutes([r[2] for r in recs]),
             "completionMinutes": minutes([r[3] for r in recs]), "outcomes": outcomes,
             "missingDeltas": missed,
             # share of member time spent asking for work rather than holding a task
-            "waitShare": round(tw / (tw + tm), 3) if tw + tm > 0 else None}
+            "waitShare": round(tw / (tw + tm), 3) if tw + tm > 0 else None,
+            "waitByGroupMinutes": {g: {"tasks": len(v), **minutes(v)} for g, v in sorted(group_waits.items())},
+            "bf16Native": {
+                "tasks": {p: by[p][0] for p in by}, "steps": {p: by[p][1] for p in by},
+                "bf16Share": {"tasks": share(0), "steps": share(1)},
+                "fp32Reasons": dict(sorted(reasons.items())),
+                "powerSoloTasks": solo_tasks},
+            "flaCapable": {"tasks": kernels,
+                           "flaShare": round(kernels["fla"] / fla_total, 3) if fla_total else None}}
 
 
 def _starved_peer_waiting(pool) -> bool:
@@ -4489,6 +4588,14 @@ def _activate_pool(pool: dict):
     target_steps = max(max(1, BASE_STEPS // 5), min(BASE_STEPS * 5, scaled_steps))
     vram_steps = target_steps
     pool_autocast = _pool_target_autocast(pool)
+    # Why fp32, for /api/stats (poolTimes.bf16Native): read now, from the same hardware reports.
+    fp32_why = None
+    if pool_autocast == "fp32":
+        _why = globals().get("_fp32_reason")
+        try:
+            fp32_why = _why(pool) if callable(_why) else None
+        except Exception:
+            fp32_why = None
     target_steps, slowest_tok_s, tok_s_assumed, step_note = _throughput_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
     # Then the round boundary, and this must happen BEFORE a chunk is taken: a pool that
     # cannot finish inside the round must not consume a chunk or open a task.
@@ -4517,6 +4624,10 @@ def _activate_pool(pool: dict):
     _dn_fn = globals().get("_pool_target_deltanet_kernel")
     pool_dn_kernel = _dn_fn(pool, pool_autocast) if callable(_dn_fn) else None
     pool["target_autocast"] = pool_autocast
+    if fp32_why is not None:
+        pool["fp32_reason"] = fp32_why
+    else:
+        pool.pop("fp32_reason", None)
     pool["target_optimizer"] = pool_optimizer
     pool["target_lr"] = pool_lr
     pool["target_warmup_steps"] = pool_warmup
@@ -10232,9 +10343,10 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         pool_id = pool["pool_id"]
         pool_size = len(pool["clients"])
         pool_base_step = pool.get("base_step")
-        _note_task_issued(client_key, pool)
+        issued = _note_task_issued(client_key, pool)
         _issue_ticket(client_key, task_id)
         metadata = _build_task_payload(pool, client_key)
+        _note_task_precision(client_key, pool, metadata, issued)
     with shard_lock:
         entry = round_state["participating_clients"].get(client_key)
         if entry is None:
