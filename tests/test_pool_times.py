@@ -251,5 +251,138 @@ class CompletePoolOutcome(unittest.TestCase):
         self.assertNotIn("p1", ns["pools"])
 
 
+class PrecisionStats(unittest.TestCase):
+    """How much bf16-capable training ran in bf16, why the rest did not, waits by group, and the
+    verified tokens of applied pools, as /api/stats reports them under poolTimes."""
+
+    SEQ, BS = 2048, 2
+    BF16_RATE, FP32_RATE = 24_000.0, 8_400.0
+
+    def setUp(self):
+        import logging
+        import math
+        log = logging.getLogger("test_pool_times_precision")
+        log.addHandler(logging.NullHandler())
+        self.ns = {"time": time, "threading": threading, "Optional": typing.Optional, "math": math,
+                   "log": log, "FL_CONFIG": {"IP_TIMEOUT_S": 300}, "POOL_BF16": "arch",
+                   "client_hardware": {}, "CROSS_CHECK": {"TARGET_BATCH_SIZE": self.BS},
+                   "MODEL_CONFIG": {"maxSeqLen": self.SEQ},
+                   "_pool_verified_tokens": lambda pr: pr["tokens"]}
+        names = HELPERS + ("_fp32_reason", "_task_precision_record", "_note_pools_applied",
+                           "_gpu_arch_class", "_gpu_card_class", "_compute_cap_for",
+                           "_pool_ccs", "_pool_archs", "_pool_cards")
+        exec(compile(_extract(names, CONSTANTS), str(SERVER), "exec"), self.ns)
+
+    def card(self, key, gpu, cc, autocast="bf16", bf16=BF16_RATE, fp32=FP32_RATE, **extra):
+        hw = {"backend": "CUDA", "gpu": gpu, "compute_cap": cc, "autocast": autocast, "bs": self.BS}
+        if bf16 is not None: hw["tok_s_bf16"] = bf16
+        if fp32 is not None: hw["tok_s_fp32"] = fp32
+        hw.update(extra)
+        self.ns["client_hardware"][key] = hw
+
+    def issue(self, key, pool, now, asked=None):
+        if asked is not None:
+            self.ns["_note_task_ask"](key, now=asked)
+        self.ns["_note_task_issued"](key, pool, now=now)
+
+    def summary(self, now=1000.0):
+        return self.ns["_pool_times_summary"](now=now)
+
+    @staticmethod
+    def pool(pid, clients, target, steps=900, **extra):
+        return {"pool_id": pid, "clients": list(clients), "target_autocast": target, "target_steps": steps, **extra}
+
+    def test_a_bf16_task_counts_its_training_time_and_wait(self):
+        self.card("a", "RTX PRO 6000 Blackwell", "sm_120")
+        self.card("b", "RTX PRO 6000 Blackwell", "sm_120")
+        p = self.pool("p", ["a", "b"], "bf16")
+        self.issue("a", p, now=100.0, asked=40.0)
+        self.issue("b", p, now=100.0, asked=100.0)
+        s = self.summary()
+        self.assertEqual(s["bf16Native"]["tasks"], {"bf16": 2, "fp32": 0})
+        self.assertEqual(s["bf16Native"]["steps"], {"bf16": 1800, "fp32": 0})
+        hours = 2 * 900 * self.BS * self.SEQ / self.BF16_RATE / 3600
+        self.assertEqual(s["bf16Native"]["trainHours"], {"bf16": round(hours, 2), "fp32": 0.0})
+        self.assertEqual(s["bf16Native"]["bf16Share"], {"tasks": 1.0, "steps": 1.0, "trainTime": 1.0})
+        self.assertEqual(s["bf16Native"]["fp32Reasons"], {})
+        self.assertEqual(s["waitByGroupMinutes"], {"CUDA-bf16": {"tasks": 2, "p50": 1.0, "p90": 1.0, "max": 1.0}})
+
+    def test_share_is_reported_by_training_time_not_only_steps(self):
+        self.card("a", "RTX PRO 6000 Blackwell", "sm_120")
+        self.card("b", "RTX PRO 6000 Blackwell", "sm_120")
+        self.card("f", "Tesla T4", "sm_75", autocast="fp32", bf16=None)
+        self.issue("a", self.pool("p1", ["a", "b"], "bf16"), now=100.0)
+        self.issue("b", self.pool("p2", ["b", "f"], "fp32"), now=200.0)
+        share = self.summary()["bf16Native"]["bf16Share"]
+        self.assertEqual(share["steps"], 0.5)
+        bf16_s, fp32_s = 1 / self.BF16_RATE, 1 / self.FP32_RATE
+        self.assertEqual(share["trainTime"], round(bf16_s / (bf16_s + fp32_s), 3))
+        self.assertLess(share["trainTime"], share["steps"])
+
+    def test_fp32_reasons_follow_the_pool_precision_rule(self):
+        self.card("bw1", "RTX PRO 6000 Blackwell", "sm_120")
+        self.card("bw2", "RTX PRO 6000 Blackwell", "sm_120")
+        self.card("ada", "RTX 4090", "sm_89")
+        self.card("t4", "Tesla T4", "sm_75", autocast="fp32", bf16=None)
+        self.issue("bw1", self.pool("p1", ["bw1", "t4"], "fp32"), now=100.0)
+        self.issue("t4", self.pool("p1b", ["bw1", "t4"], "fp32"), now=100.0)
+        self.issue("bw2", self.pool("p2", ["ada", "bw2"], "fp32"), now=110.0)
+        self.issue("bw1", self.pool("p3", ["bw2", "bw1"], "fp32", rescue={"open": False, "by": "bw1"}), now=120.0)
+        s = self.summary()
+        self.assertEqual(s["bf16Native"]["fp32Reasons"],
+                         {"fp32_member": 1, "mixed_generation": 1, "rescue_seat": 1})
+        # the fp32-native card is not a bf16-native task
+        self.assertEqual(s["bf16Native"]["tasks"], {"bf16": 0, "fp32": 3})
+
+    def test_bf16_off_is_its_own_reason(self):
+        self.ns["POOL_BF16"] = "off"
+        self.card("a", "RTX 4090", "sm_89")
+        self.card("b", "RTX 4090", "sm_89")
+        self.issue("a", self.pool("p", ["a", "b"], "fp32"), now=100.0)
+        self.assertEqual(self.summary()["bf16Native"]["fp32Reasons"], {"bf16_off": 1})
+
+    def test_unmeasured_rates_are_left_out_of_training_time(self):
+        # bf16 pool, but only the legacy header: no bf16 rate to estimate with
+        self.card("a", "RTX 4090", "sm_89", bf16=None, fp32=None, tok_s=9000.0)
+        # fp32 pool, bf16 rate measured but no fp32 rate: not guessed from bf16
+        self.card("b", "RTX 4090", "sm_89", fp32=None)
+        self.issue("a", self.pool("p1", ["a"], "bf16"), now=100.0)
+        self.issue("b", self.pool("p2", ["b"], "fp32"), now=100.0)
+        s = self.summary()["bf16Native"]
+        self.assertEqual(s["unmeasuredTasks"], 2)
+        self.assertEqual(s["trainHours"], {"bf16": 0.0, "fp32": 0.0})
+        self.assertIsNone(s["bf16Share"]["trainTime"])
+        self.assertEqual(s["tasks"], {"bf16": 1, "fp32": 1})
+
+    def test_refetching_the_same_task_is_one_task(self):
+        self.card("a", "RTX 4090", "sm_89")
+        p = self.pool("p", ["a"], "bf16")
+        self.issue("a", p, now=100.0)
+        self.issue("a", p, now=160.0)
+        self.assertEqual(len(self.ns["_POOL_TIMES"]["tasks"]), 1)
+
+    def test_rows_older_than_the_window_drop_out(self):
+        self.card("a", "RTX 4090", "sm_89")
+        self.issue("a", self.pool("p", ["a"], "bf16"), now=0.0)
+        self.assertEqual(self.summary(now=25 * 3600.0)["bf16Native"]["tasks"], {"bf16": 0, "fp32": 0})
+
+    def test_waiting_now_counts_clients_still_asking(self):
+        self.card("a", "RTX 4090", "sm_89")
+        self.card("m", "Apple M2", "", autocast="fp32", backend="MPS", bf16=None)
+        self.ns["_note_task_ask"]("a", now=700.0)
+        self.ns["_note_task_ask"]("a", now=940.0)
+        self.ns["_note_task_ask"]("m", now=100.0)      # quiet since: left
+        self.assertEqual(self.summary(now=1000.0)["waitingNow"],
+                         {"CUDA-bf16": {"clients": 1, "oldestMinutes": 5.0}})
+
+    def test_applied_tokens_count_only_applied_pools(self):
+        ready = [{"pool_id": "a", "target_autocast": "bf16", "tokens": 100},
+                 {"pool_id": "b", "target_autocast": "fp32", "tokens": 40},
+                 {"pool_id": "c", "target_autocast": "bf16", "tokens": 999}]
+        self.ns["_note_pools_applied"](ready, {"a", "b"}, now=500.0)
+        self.assertEqual(self.summary()["appliedTokens"],
+                         {"byPrecision": {"bf16": 100, "fp32": 40}, "pools": {"bf16": 1, "fp32": 1}})
+
+
 if __name__ == "__main__":
     unittest.main()

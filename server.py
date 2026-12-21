@@ -2530,7 +2530,10 @@ def _waited_s(client_key: str) -> float:
 # so its _WAITERS entry stays.
 POOL_TIMES_HOURS = 24
 POOL_TIMES_MAX = 5000
-_POOL_TIMES = {"waits": [], "members": [], "pools": [], "missing": []}
+# "tasks": one row per member handed a task, with its native precision and the pool's, so the
+# stats can say how much bf16-capable training ran in bf16 and why the rest did not. "applied":
+# one row per pool whose update the aggregation applied, with its precision and verified tokens.
+_POOL_TIMES = {"waits": [], "members": [], "pools": [], "missing": [], "tasks": [], "applied": []}
 _POOL_TIMES_LOCK = threading.Lock()
 _TASK_WAIT_SINCE: dict = {}     # client -> [first ask, last ask] while it has no task
 
@@ -2568,8 +2571,61 @@ def _note_task_issued(client_key: str, pool: dict, now: Optional[float] = None) 
     if client_key in issued:
         return
     issued.append(client_key)
+    wait_s = max(0.0, now - float(st[0])) if st is not None else None
     if st is not None:
-        _times_append("waits", (now, max(0.0, now - float(st[0]))))
+        _times_append("waits", (now, wait_s))
+    try:
+        _times_append("tasks", _task_precision_record(client_key, pool, now, wait_s))
+    except Exception as e:
+        log.warning(f"⚠️ task precision not recorded for {client_key}: {e}")
+
+
+def _fp32_reason(pool: dict, client_key: str) -> str:
+    """Why a bf16-native member trains this pool in fp32, checked in the order
+    _pool_target_autocast decides (a rescue seat first: the pool's precision was fixed before)."""
+    if (pool.get("rescue") or {}).get("by") == client_key:
+        return "rescue_seat"
+    if POOL_BF16 == "off":
+        return "bf16_off"
+    for c in pool["clients"]:
+        if c != client_key and str((client_hardware.get(c) or {}).get("autocast") or "").lower() == "fp32":
+            return "fp32_member"
+    if len(_pool_ccs(pool)) > 1 or (POOL_BF16 in ("arch", "strict") and len(_pool_archs(pool)) > 1):
+        return "mixed_generation"
+    if POOL_BF16 == "strict" and len(_pool_cards(pool)) > 1:
+        return "card_mismatch"
+    return "other"
+
+
+def _task_precision_record(client_key: str, pool: dict, now: float, wait_s: Optional[float]) -> tuple:
+    """(time, backend, native, target, fp32 reason, steps, estimated training s, wait s) for one
+    member handed its pool's task. native is the precision the server pools the client in after
+    forcing (get_task); the estimate uses only the rate the client measured in the pool's own
+    precision, and is None (unmeasured) rather than guessed from the other precision."""
+    hw = client_hardware.get(client_key) or {}
+    backend = str(hw.get("backend") or "?").upper()
+    native = str(hw.get("autocast") or "?").lower()
+    target = str(pool.get("target_autocast") or "?").lower()
+    reason = _fp32_reason(pool, client_key) if native == "bf16" and target == "fp32" else None
+    steps = int(pool.get("target_steps") or 0)
+    est_s = None
+    rate = hw.get("tok_s_bf16") if target == "bf16" else hw.get("tok_s_fp32") if target == "fp32" else None
+    try:
+        rate = float(rate) if rate is not None and not isinstance(rate, bool) else None
+    except (TypeError, ValueError):
+        rate = None
+    if rate is not None and math.isfinite(rate) and rate > 0 and steps > 0:
+        bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
+        est_s = steps * bs * MODEL_CONFIG["maxSeqLen"] / rate
+    return (now, backend, native, target, reason, steps, est_s, wait_s)
+
+
+def _note_pools_applied(ready_pool_list, applied_ids, now=None) -> None:
+    """Record each pool the aggregation applied: its precision and its verified unique tokens."""
+    now = time.time() if now is None else now
+    for pr in ready_pool_list:
+        if pr.get("pool_id") not in applied_ids: continue
+        _times_append("applied", (now, str(pr.get("target_autocast") or "?").lower(), _pool_verified_tokens(pr)))
 
 
 def _note_pool_end(pool: dict, outcome: str, now: Optional[float] = None,
@@ -2608,6 +2664,8 @@ def _pool_times_summary(now: Optional[float] = None) -> dict:
         members = [sec for t, sec in _POOL_TIMES["members"] if t >= cut]
         recs = [r for r in _POOL_TIMES["pools"] if r[0] >= cut]
         missing = [why for t, why in _POOL_TIMES["missing"] if t >= cut]
+        tasks = [r for r in _POOL_TIMES["tasks"] if r[0] >= cut]
+        applied = [r for r in _POOL_TIMES["applied"] if r[0] >= cut]
 
     def minutes(vals):
         vals = sorted(v / 60.0 for v in vals if v is not None)
@@ -2622,13 +2680,66 @@ def _pool_times_summary(now: Optional[float] = None) -> dict:
     for why in missing:
         missed[why] = missed.get(why, 0) + 1
     tw, tm = sum(waits), sum(members)
+
+    # bf16-native members by the precision their pool trained in: tasks, steps, and training time
+    # estimated from the rate each measured in that precision. Training time is the share that
+    # matters: a bf16 step takes about a third of the time of an fp32 one, so step share flatters.
+    by = {"bf16": [0, 0, 0.0], "fp32": [0, 0, 0.0]}
+    unmeasured, reasons, group_waits = 0, {}, {}
+    for _t, backend, native, target, reason, steps, est_s, wait_s in tasks:
+        if wait_s is not None:
+            group_waits.setdefault(f"{backend}-{native}", []).append(wait_s)
+        if native != "bf16" or target not in by:
+            continue
+        row = by[target]
+        row[0] += 1
+        row[1] += steps
+        if est_s is None:
+            unmeasured += 1
+        else:
+            row[2] += est_s
+        if reason:
+            reasons[reason] = reasons.get(reason, 0) + 1
+
+    def share(i):
+        total = by["bf16"][i] + by["fp32"][i]
+        return round(by["bf16"][i] / total, 3) if total else None
+
+    # Clients asking for work right now, by backend and native precision (quiet ones left).
+    waiting = {}
+    hw_all = globals().get("client_hardware") or {}
+    for key, (first, last) in list(_TASK_WAIT_SINCE.items()):
+        if now - last > float(FL_CONFIG["IP_TIMEOUT_S"]):
+            continue
+        hw = hw_all.get(key) or {}
+        g = waiting.setdefault(f"{str(hw.get('backend') or '?').upper()}-{str(hw.get('autocast') or '?').lower()}",
+                               {"clients": 0, "oldestMinutes": 0.0})
+        g["clients"] += 1
+        g["oldestMinutes"] = max(g["oldestMinutes"], round(max(0.0, now - first) / 60.0, 1))
+
+    applied_tokens, applied_pools = {}, {}
+    for _t, target, tokens in applied:
+        applied_tokens[target] = applied_tokens.get(target, 0) + int(tokens or 0)
+        applied_pools[target] = applied_pools.get(target, 0) + 1
+
     return {"hours": POOL_TIMES_HOURS, "tasks": len(waits), "deltas": len(members), "pools": len(recs),
             "waitForTaskMinutes": minutes(waits), "activationToDeltaMinutes": minutes(members),
             "deltaSpreadMinutes": minutes([r[2] for r in recs]),
             "completionMinutes": minutes([r[3] for r in recs]), "outcomes": outcomes,
             "missingDeltas": missed,
             # share of member time spent asking for work rather than holding a task
-            "waitShare": round(tw / (tw + tm), 3) if tw + tm > 0 else None}
+            "waitShare": round(tw / (tw + tm), 3) if tw + tm > 0 else None,
+            "waitByGroupMinutes": {g: {"tasks": len(v), **minutes(v)} for g, v in sorted(group_waits.items())},
+            "waitingNow": dict(sorted(waiting.items())),
+            "bf16Native": {
+                "tasks": {p: by[p][0] for p in by}, "steps": {p: by[p][1] for p in by},
+                "trainHours": {p: round(by[p][2] / 3600.0, 2) for p in by},
+                "bf16Share": {"tasks": share(0), "steps": share(1), "trainTime": share(2)},
+                # tasks whose rate in the pool's precision was never measured: left out of trainHours
+                "unmeasuredTasks": unmeasured,
+                "fp32Reasons": dict(sorted(reasons.items()))},
+            "appliedTokens": {"byPrecision": dict(sorted(applied_tokens.items())),
+                              "pools": dict(sorted(applied_pools.items()))}}
 
 
 def _starved_peer_waiting(pool) -> bool:
@@ -5872,6 +5983,7 @@ def _complete_pool_sync(pool: dict):
                 # pool's thread may apply the entry as soon as pool_lock is released.
                 out_entry["base_step"] = _pool_weight_step
                 out_entry["activated_at"] = pool.get("activated_at")
+                out_entry["target_autocast"] = pool.get("target_autocast")   # for appliedTokens in /api/stats
             if out_entry is not None and online:
                 _protect_agg_deltas([out_entry])
                 _persist_agg_queued(out_entry)
@@ -9417,6 +9529,10 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                                        step_before, step_fraction)
             except Exception as e:
                 log.warning(f"⚠️ pool lag not recorded: {e}")
+            try:
+                _note_pools_applied(ready_pool_list, {v[0] for v in validated})
+            except Exception as e:
+                log.warning(f"⚠️ applied pools not recorded: {e}")
             if CROWDGPT_AGG_MODE == "online":
                 # Credit round weight only once validation and the norm guard both pass.
                 _ROUND_WEIGHT["applied"] += applied_pw
